@@ -1,6 +1,7 @@
 """资源争用锁。"""
 from __future__ import annotations
 
+import sqlite3
 import time
 from typing import Annotated
 
@@ -26,10 +27,16 @@ def try_acquire(conn, resource_key: str, holder: str, reason: str = "") -> bool:
         return False
     if existing:
         return True
-    conn.execute(
-        "INSERT INTO resource_locks(resource_key,holder,reason,created_at) VALUES(?,?,?,?)",
-        (resource_key, holder, reason, time.time()),
-    )
+    try:
+        conn.execute(
+            "INSERT INTO resource_locks(resource_key,holder,reason,created_at) VALUES(?,?,?,?)",
+            (resource_key, holder, reason, time.time()),
+        )
+        # 就绪修锚：抢锁立即落盘，避免两路各自读到空表后双双插入（UNIQUE 冲突升 IntegrityError）
+        conn.commit()
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        return False
     return True
 
 

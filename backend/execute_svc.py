@@ -39,6 +39,9 @@ def execute(body: ExecuteIn, user=Depends(require_roles("admin", "delegate"))):
         try:
             q = conn.execute("SELECT * FROM timelock_queue WHERE id=?", (body.queue_id,)).fetchone()
             assert_queue_status(q, "ready")
+            # 就绪修锚：提前 ready 不得被当成可执行，跨表核 ETA 未到期一律拒写
+            if time.time() < q["eta_at"]:
+                raise HTTPException(409, "时锁未到期，禁止写入执行回执")
             prop = conn.execute("SELECT * FROM proposals WHERE id=?", (q["proposal_id"],)).fetchone()
             assert_proposal_status(prop, "queued")
             if conn.execute(

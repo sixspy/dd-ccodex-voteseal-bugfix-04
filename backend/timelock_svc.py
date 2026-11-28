@@ -73,15 +73,25 @@ def enqueue(body: QueueIn, user=Depends(require_roles("admin", "delegate"))):
 
 @router.post("/{queue_id}/mark-ready")
 def mark_ready(queue_id: int, user=Depends(require_roles("admin", "delegate"))):
+    key = f"timelock-ready:{queue_id}"
     with connect() as conn:
-        row = conn.execute("SELECT * FROM timelock_queue WHERE id=?", (queue_id,)).fetchone()
-        assert_queue_status(row, "queued")
-        # BUGFIX-04 埋雷：mark_ready 跳过到期时刻比较
-        # if time.time() < row["eta_at"]:
-        #     raise HTTPException(409, "时锁未到期")
-        conn.execute("UPDATE timelock_queue SET status='ready' WHERE id=?", (queue_id,))
-        audit(conn, user["username"], "timelock.ready", row["code"], "到期可执行")
-        conn.commit()
+        if not try_acquire(conn, key, user["username"], "提前就绪互斥"):
+            raise HTTPException(409, "提前就绪互斥：另一路正在标就绪")
+        try:
+            row = conn.execute("SELECT * FROM timelock_queue WHERE id=?", (queue_id,)).fetchone()
+            assert_queue_status(row, "queued")
+            prop = conn.execute("SELECT * FROM proposals WHERE id=?", (row["proposal_id"],)).fetchone()
+            # 跨表联查：提案必须仍在 queued，防止队列行与提案状态分叉
+            assert_proposal_status(prop, "queued")
+            if time.time() < row["eta_at"]:
+                # 就绪修锚：未到期标就绪必须拦截，整笔拒写（不写状态、不写审计）
+                raise HTTPException(409, "时锁未到期")
+            conn.execute("UPDATE timelock_queue SET status='ready' WHERE id=?", (queue_id,))
+            audit(conn, user["username"], "timelock.ready", row["code"], "到期可执行")
+            conn.commit()
+        finally:
+            release(conn, key, user["username"])
+            conn.commit()
         return get_queue(queue_id, user)
 
 
